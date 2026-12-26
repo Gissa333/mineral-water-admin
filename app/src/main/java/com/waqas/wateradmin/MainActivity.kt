@@ -22,6 +22,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.Switch
+import com.waqas.wateradmin.data.WaterDriver
 import com.waqas.wateradmin.data.WaterLogic
 import com.waqas.wateradmin.data.WaterOrder
 import com.waqas.wateradmin.data.WaterProduct
@@ -29,6 +30,7 @@ import com.waqas.wateradmin.net.FirebaseClient
 import com.waqas.wateradmin.net.FirebaseException
 import com.waqas.wateradmin.notify.OrderAlerts
 import com.waqas.wateradmin.notify.OrderWatchService
+import com.waqas.wateradmin.ui.LocationHelper
 import com.waqas.wateradmin.ui.Palette
 import com.waqas.wateradmin.ui.addFull
 import com.waqas.wateradmin.ui.addWeighted
@@ -66,6 +68,9 @@ class MainActivity : Activity() {
     private var adminState = STATE_LOADING
     private var products: List<WaterProduct> = emptyList()
     private var orders: List<WaterOrder> = emptyList()
+    private var drivers: List<WaterDriver> = emptyList()
+    private var storeLat = 0.0
+    private var storeLng = 0.0
     private var statusFilter: String? = null
     private var loadError: String? = null
     private var editingProduct: WaterProduct? = null
@@ -169,7 +174,26 @@ class MainActivity : Activity() {
                 .setNegativeButton("لاحقًا", null)
                 .show()
         }
+        if (requestCode == 22) {
+            if (LocationHelper.hasPermission(this)) captureStoreLocation()
+            else toast("لم يُسمح بالموقع؛ فعّل إذن الموقع لضبط موقع المتجر.")
+        }
         render(background = true)
+    }
+
+    private fun captureStoreLocation() {
+        toast("جارٍ التقاط موقع المتجر…")
+        LocationHelper.currentLocation(this,
+            onResult = { lat, lng ->
+                runTask(action = {
+                    client.saveStoreLocation(lat, lng)
+                    "ضُبط موقع المتجر لملاحة موظف التوصيل."
+                }, onSuccess = {
+                    storeLat = lat; storeLng = lng; render()
+                })
+            },
+            onError = { message -> toast(message) }
+        )
     }
 
     private fun notificationsAllowed(): Boolean =
@@ -348,6 +372,10 @@ class MainActivity : Activity() {
             try {
                 val fetchedOrders = client.fetchAllOrders()
                 val fetchedProducts = client.fetchProducts()
+                val fetchedDrivers = try { client.fetchDrivers() }
+                    catch (e: Exception) { emptyList() }
+                val fetchedStore = try { client.fetchStoreLocation() }
+                    catch (e: Exception) { null }
                 runOnUiThread {
                     val newOrders = fetchedOrders.filter { it.id !in knownOrderIds }
                     if (!firstOrdersLoad && newOrders.isNotEmpty()) {
@@ -364,6 +392,11 @@ class MainActivity : Activity() {
                     firstOrdersLoad = false
                     orders = fetchedOrders
                     products = fetchedProducts
+                    drivers = fetchedDrivers
+                    if (fetchedStore != null) {
+                        storeLat = fetchedStore.first
+                        storeLng = fetchedStore.second
+                    }
                     loadError = null
                     if (editingProduct == null && editingProductId != null) {
                         editingProduct = fetchedProducts
@@ -466,6 +499,7 @@ class MainActivity : Activity() {
                 listOf(
                     TAB_ORDERS to "الطلبات (${orders.size})",
                     TAB_PRODUCTS to "الأصناف (${products.size})",
+                    TAB_DRIVERS to "التوصيل (${drivers.count { it.approved }})",
                     TAB_ACCOUNT to "حسابي"
                 ).forEach { (id, label) ->
                     val button = if (tab == id) primaryButton(label) { tab = id; render() }
@@ -476,6 +510,7 @@ class MainActivity : Activity() {
                 when (tab) {
                     TAB_ORDERS -> renderOrders(content)
                     TAB_PRODUCTS -> renderProducts(content)
+                    TAB_DRIVERS -> renderDrivers(content)
                     else -> renderAccount(content)
                 }
             }
@@ -612,20 +647,21 @@ class MainActivity : Activity() {
         if (loadError != null) {
             content.addFull(text(loadError!!, 15f, Palette.RED, gravity = Gravity.CENTER))
         }
-        val filters = row()
-        val allButton = if (statusFilter == null) primaryButton("الكل") {
-            statusFilter = null; render()
-        } else softButton("الكل") { statusFilter = null; render() }
-        filters.addWeighted(allButton)
-        WaterOrder.ALL_STATUSES.forEach { status ->
-            val count = orders.count { it.status == status }
-            val label = "${WaterLogic.statusLabel(status)} ($count)"
-            val button = if (statusFilter == status) primaryButton(label) {
-                statusFilter = status; render()
-            } else softButton(label) { statusFilter = status; render() }
-            filters.addWeighted(button)
+        val filterStatuses = listOf<String?>(null) + WaterOrder.ALL_STATUSES
+        filterStatuses.chunked(5).forEach { chunk ->
+            val filters = row()
+            chunk.forEach { status ->
+                val label = if (status == null) "الكل (${orders.size})"
+                else "${WaterLogic.statusLabel(status)} " +
+                    "(${orders.count { it.status == status }})"
+                val button = if (statusFilter == status) primaryButton(label) {
+                    statusFilter = status; render()
+                } else softButton(label) { statusFilter = status; render() }
+                filters.addWeighted(button)
+            }
+            content.addView(filters)
+            content.addFull(space(6))
         }
-        content.addView(filters)
         content.addFull(space(12))
         val visible = orders.filter { statusFilter == null || it.status == statusFilter }
         if (visible.isEmpty()) {
@@ -654,6 +690,73 @@ class MainActivity : Activity() {
         card.addView(top)
         card.addFull(text("الجوال: ${order.customerPhone}", 15f, Palette.BLUE), 6)
         card.addFull(text("العنوان: ${order.customerAddress}", 15f, Palette.INK), 4)
+        if (order.hasCustomerLocation) {
+            card.addFull(
+                text(
+                    "📍 موقع العميل: ${order.customerLat}, ${order.customerLng}",
+                    14f, Palette.BLUE
+                ), 4
+            )
+            val locRow = row()
+            locRow.addWeighted(softButton("فتح موقع العميل في الخرائط") {
+                LocationHelper.openMaps(
+                    this, order.customerLat, order.customerLng,
+                    "موقع ${order.customerName}"
+                )
+            })
+            if (order.deliveryUid.isNotBlank() &&
+                order.status != WaterOrder.STATUS_DELIVERED &&
+                order.status != WaterOrder.STATUS_CANCELLED
+            ) {
+                locRow.addWeighted(primaryButton("🗺️ تتبع الموظف مباشرة") {
+                    startActivity(
+                        Intent(this, TrackingActivity::class.java)
+                            .putExtra(TrackingActivity.EXTRA_ORDER_ID, order.id)
+                    )
+                })
+            }
+            card.addFull(locRow, 6)
+        }
+        if (order.deliveryName.isNotBlank()) {
+            card.addFull(
+                text(
+                    "🚚 موظف التوصيل: ${order.deliveryName} – ${order.deliveryPhone}",
+                    15f, Palette.INK, bold = true
+                ), 6
+            )
+            if (order.hasDeliveryLocation) {
+                val dist = if (order.hasCustomerLocation) {
+                    " • المسافة للعميل " + WaterLogic.formatDistance(
+                        WaterLogic.distanceKm(
+                            order.deliveryLat, order.deliveryLng,
+                            order.customerLat, order.customerLng
+                        )
+                    )
+                } else ""
+                card.addFull(
+                    text(
+                        "إحداثيات الموظف: ${order.deliveryLat}, ${order.deliveryLng}" +
+                            dist +
+                            if (order.deliveryLocationAt > 0L)
+                                " • آخر تحديث ${formatDate(order.deliveryLocationAt)}"
+                            else "",
+                        13f, Palette.BLUE
+                    ), 4
+                )
+            }
+        }
+        if (order.collectedAmount > 0.0) {
+            card.addFull(
+                text(
+                    "المبلغ المحصّل عند التسليم: " +
+                        WaterLogic.formatPrice(order.collectedAmount),
+                    15f, Palette.GREEN, bold = true
+                ), 4
+            )
+        }
+        if (order.eventsText.isNotBlank()) {
+            card.addFull(text(formatEvents(order.eventsText), 13f, Palette.MUTED), 6)
+        }
         if (order.notes.isNotBlank()) {
             card.addFull(text("ملاحظات: ${order.notes}", 14f, Palette.MUTED), 4)
         }
@@ -665,22 +768,184 @@ class MainActivity : Activity() {
                 16f, Palette.DEEP, bold = true
             ), 6
         )
+        // إسناد موظف توصيل معتمد أو فك الإسناد
+        val assignRow = row()
+        assignRow.addWeighted(primaryButton(
+            if (order.deliveryUid.isBlank()) "إسناد لموظف توصيل"
+            else "تغيير موظف التوصيل"
+        ) { showAssignDialog(order) })
+        if (order.deliveryUid.isNotBlank() &&
+            order.status != WaterOrder.STATUS_DELIVERED
+        ) {
+            assignRow.addWeighted(softButton("فك الإسناد", Palette.RED) {
+                runTask(action = {
+                    client.patchOrder(
+                        order.id,
+                        mapOf(
+                            "deliveryUid" to "", "deliveryName" to "",
+                            "deliveryPhone" to "",
+                            "status" to WaterOrder.STATUS_READY,
+                            "eventsText" to WaterLogic.appendEvent(
+                                order.eventsText, "فكّ التحكم إسناد الطلب",
+                                System.currentTimeMillis()
+                            )
+                        )
+                    )
+                    "فُك إسناد الطلب وصار جاهزًا لموظف آخر."
+                })
+            })
+        }
+        card.addFull(assignRow, 10)
+        val adminStatuses = listOf(
+            WaterOrder.STATUS_NEW, WaterOrder.STATUS_PREPARING,
+            WaterOrder.STATUS_READY, WaterOrder.STATUS_CANCELLED
+        ).filter { it != order.status }
         val actions = row()
-        WaterOrder.ALL_STATUSES
-            .filter { it != order.status }
-            .forEach { status ->
-                val color = if (status == WaterOrder.STATUS_CANCELLED) Palette.RED
-                else Palette.BLUE
-                actions.addWeighted(softButton(WaterLogic.statusLabel(status), color) {
+        adminStatuses.forEach { status ->
+            val color = if (status == WaterOrder.STATUS_CANCELLED) Palette.RED
+            else Palette.BLUE
+            actions.addWeighted(softButton(WaterLogic.statusLabel(status), color) {
+                runTask(action = {
+                    client.patchOrder(
+                        order.id,
+                        mapOf(
+                            "status" to status,
+                            "eventsText" to WaterLogic.appendEvent(
+                                order.eventsText,
+                                "غيّر التحكم الحالة إلى " +
+                                    WaterLogic.statusLabel(status),
+                                System.currentTimeMillis()
+                            )
+                        )
+                    )
+                    "صارت حالة الطلب: ${WaterLogic.statusLabel(status)}"
+                })
+            })
+        }
+        card.addFull(actions, 8)
+        return card
+    }
+
+    private fun showAssignDialog(order: WaterOrder) {
+        val approved = drivers.filter { it.approved }
+        if (approved.isEmpty()) {
+            toast("لا يوجد موظف توصيل معتمد بعد؛ اعتمد موظفًا من تبويب التوصيل.")
+            tab = TAB_DRIVERS; render(); return
+        }
+        val labels = approved.map {
+            "${it.name} – ${it.phone}" +
+                if (it.available) "" else " (غير متاح)"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("إسناد الطلب لموظف توصيل")
+            .setItems(labels) { _, which ->
+                val driver = approved[which]
+                runTask(action = {
+                    client.patchOrder(
+                        order.id,
+                        mapOf(
+                            "deliveryUid" to driver.uid,
+                            "deliveryName" to driver.name,
+                            "deliveryPhone" to driver.phone,
+                            "status" to WaterOrder.STATUS_ASSIGNED,
+                            "eventsText" to WaterLogic.appendEvent(
+                                order.eventsText,
+                                "أسند التحكم الطلب إلى ${driver.name}",
+                                System.currentTimeMillis()
+                            )
+                        )
+                    )
+                    "أُسند الطلب إلى ${driver.name}."
+                })
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun renderDrivers(content: LinearLayout) {
+        content.addFull(
+            text("موظفو التوصيل", 20f, Palette.DEEP, bold = true)
+        )
+        content.addFull(
+            text(
+                "موظف التوصيل يسجّل من تطبيق التوصيل، واعتمادك هنا " +
+                    "يفتح له استلام الطلبات الجاهزة وتتبع موقعه أثناء التوصيل.",
+                14f, Palette.MUTED
+            ), 6
+        )
+        content.addFull(space(10))
+        if (drivers.isEmpty()) {
+            content.addFull(
+                text(
+                    "لا يوجد موظفون مسجلون بعد. شارك تطبيق التوصيل مع " +
+                        "موظفك ليسجّل حسابه ثم اعتمده من هنا.",
+                    16f, Palette.MUTED, gravity = Gravity.CENTER
+                )
+            )
+            return
+        }
+        drivers.forEach { driver ->
+            val card = card()
+            val top = row()
+            top.addWeighted(text(driver.name, 18f, Palette.INK, bold = true))
+            top.addView(
+                text(
+                    if (driver.approved) "معتمد" else "بانتظار الاعتماد",
+                    15f, if (driver.approved) Palette.GREEN else Palette.ORANGE,
+                    bold = true
+                )
+            )
+            card.addView(top)
+            card.addFull(text("الجوال: ${driver.phone}", 15f, Palette.BLUE), 6)
+            card.addFull(text(driver.email, 14f, Palette.MUTED), 2)
+            val active = orders.count {
+                it.deliveryUid == driver.uid &&
+                    it.status != WaterOrder.STATUS_DELIVERED &&
+                    it.status != WaterOrder.STATUS_CANCELLED
+            }
+            card.addFull(
+                text(
+                    "طلبات نشطة معه: $active" +
+                        if (driver.locationAt > 0L)
+                            " • آخر موقع ${formatDate(driver.locationAt)}"
+                        else "",
+                    14f, Palette.INK
+                ), 4
+            )
+            val actions = row()
+            if (driver.approved) {
+                actions.addWeighted(softButton("إيقاف الاعتماد", Palette.RED) {
                     runTask(action = {
-                        client.updateOrderStatus(order.id, status)
-                        "صارت حالة الطلب: ${WaterLogic.statusLabel(status)}"
+                        client.setDriverApproved(driver.uid, false)
+                        "أُوقف اعتماد ${driver.name}."
+                    })
+                })
+            } else {
+                actions.addWeighted(primaryButton("اعتماد موظف التوصيل") {
+                    runTask(action = {
+                        client.setDriverApproved(driver.uid, true)
+                        "اعتُمد ${driver.name} موظف توصيل."
                     })
                 })
             }
-        card.addFull(actions, 10)
-        return card
+            if (driver.lat != 0.0 || driver.lng != 0.0) {
+                actions.addWeighted(softButton("موقعه في الخرائط") {
+                    LocationHelper.openMaps(
+                        this, driver.lat, driver.lng, driver.name
+                    )
+                })
+            }
+            card.addFull(actions, 10)
+            content.addView(card)
+        }
     }
+
+    private fun formatEvents(eventsText: String): String =
+        eventsText.lines().filter { it.isNotBlank() }.joinToString("\n") { line ->
+            val time = line.substringBefore("|").toLongOrNull() ?: 0L
+            val label = line.substringAfter("|", line)
+            "• $label" + if (time > 0L) " – ${formatDate(time)}" else ""
+        }
 
     private fun renderProducts(content: LinearLayout) {
         content.addFull(primaryButton("＋ إضافة منتج جديد") {
@@ -923,6 +1188,22 @@ class MainActivity : Activity() {
                 openNotificationSettings()
             }, 8)
         }
+        content.addFull(space(14))
+        content.addFull(
+            text("موقع المتجر / المخزن", 17f, Palette.INK, bold = true)
+        )
+        content.addFull(
+            text(
+                if (storeLat != 0.0 || storeLng != 0.0)
+                    "📍 $storeLat, $storeLng – يتنقل إليه موظف التوصيل لاستلام الطلبات."
+                else "لم يُضبط بعد؛ اضبطه من موقعك الحالي لملاحة موظف التوصيل.",
+                14f, Palette.MUTED
+            ), 6
+        )
+        content.addFull(softButton("ضبط موقع المتجر من موقعي الحالي") {
+            if (LocationHelper.hasPermission(this)) captureStoreLocation()
+            else LocationHelper.requestPermission(this, 22)
+        }, 8)
         content.addFull(primaryButton("تحديث الآن") { refresh(false) }, 16)
         content.addFull(softButton("تسجيل الخروج", Palette.RED) {
             signOut()
@@ -934,7 +1215,11 @@ class MainActivity : Activity() {
     private fun statusColor(status: String): Int = when (status) {
         WaterOrder.STATUS_NEW -> Palette.ORANGE
         WaterOrder.STATUS_PREPARING -> Palette.BLUE
+        WaterOrder.STATUS_READY -> Palette.ORANGE
+        WaterOrder.STATUS_ASSIGNED -> Palette.BLUE
+        WaterOrder.STATUS_PICKED_UP -> Palette.SKY
         WaterOrder.STATUS_ON_THE_WAY -> Palette.SKY
+        WaterOrder.STATUS_ARRIVED -> Palette.GREEN
         WaterOrder.STATUS_DELIVERED -> Palette.GREEN
         else -> Palette.RED
     }
@@ -958,6 +1243,7 @@ class MainActivity : Activity() {
         private const val TAB_ORDERS = 0
         private const val TAB_PRODUCTS = 1
         private const val TAB_ACCOUNT = 2
+        private const val TAB_DRIVERS = 3
         private const val STATE_LOADING = 0
         private const val STATE_SIGNED_OUT = 1
         private const val STATE_UNCLAIMED = 2
