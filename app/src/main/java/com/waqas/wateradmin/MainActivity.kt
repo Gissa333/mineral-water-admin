@@ -774,25 +774,17 @@ class MainActivity : Activity() {
                     14f, Palette.BLUE
                 ), 4
             )
-            val locRow = row()
-            locRow.addWeighted(softButton("فتح موقع العميل في الخرائط") {
-                LocationHelper.openMaps(
-                    this, order.customerLat, order.customerLng,
-                    "موقع ${order.customerName}"
-                )
-            })
             if (order.deliveryUid.isNotBlank() &&
                 order.status != WaterOrder.STATUS_DELIVERED &&
                 order.status != WaterOrder.STATUS_CANCELLED
             ) {
-                locRow.addWeighted(primaryButton("🗺️ تتبع الموظف مباشرة") {
+                card.addFull(primaryButton("🔴 تتبع المندوب LIVE داخل التطبيق") {
                     startActivity(
                         Intent(this, TrackingActivity::class.java)
                             .putExtra(TrackingActivity.EXTRA_ORDER_ID, order.id)
                     )
-                })
+                }, 6)
             }
-            card.addFull(locRow, 6)
         }
         if (order.deliveryName.isNotBlank()) {
             card.addFull(
@@ -1005,10 +997,16 @@ class MainActivity : Activity() {
                     })
                 })
             }
-            if (driver.lat != 0.0 || driver.lng != 0.0) {
-                actions.addWeighted(softButton("موقعه في الخرائط") {
-                    LocationHelper.openMaps(
-                        this, driver.lat, driver.lng, driver.name
+            val activeOrder = orders.firstOrNull {
+                it.deliveryUid == driver.uid &&
+                    it.status != WaterOrder.STATUS_DELIVERED &&
+                    it.status != WaterOrder.STATUS_CANCELLED
+            }
+            if (activeOrder != null) {
+                actions.addWeighted(softButton("🔴 تتبعه LIVE داخل التطبيق") {
+                    startActivity(
+                        Intent(this, TrackingActivity::class.java)
+                            .putExtra(TrackingActivity.EXTRA_ORDER_ID, activeOrder.id)
                     )
                 })
             }
