@@ -25,7 +25,9 @@ import android.widget.LinearLayout
 import android.widget.Switch
 import com.waqas.wateradmin.data.WaterDriver
 import com.waqas.wateradmin.data.WaterLogic
+import com.waqas.wateradmin.data.ReportLogic
 import com.waqas.wateradmin.data.WaterOrder
+import com.waqas.wateradmin.data.WaterRemittance
 import com.waqas.wateradmin.data.WaterProduct
 import com.waqas.wateradmin.net.FirebaseClient
 import com.waqas.wateradmin.net.FirebaseException
@@ -71,6 +73,13 @@ class MainActivity : Activity() {
     private var products: List<WaterProduct> = emptyList()
     private var orders: List<WaterOrder> = emptyList()
     private var drivers: List<WaterDriver> = emptyList()
+    private var remittances: List<WaterRemittance> = emptyList()
+    private var remittancesError = false
+    private var reportMonthly = false
+    private var reportAnchor = System.currentTimeMillis()
+    private var remitDriverUid = ""
+    private var remitAmount = ""
+    private var remitNote = ""
     private var storeLat = 0.0
     private var storeLng = 0.0
     private var statusFilter: String? = null
@@ -301,7 +310,7 @@ class MainActivity : Activity() {
     }
 
     private fun formOpen(): Boolean =
-        adminState == STATE_SIGNED_OUT || showProductForm
+        adminState == STATE_SIGNED_OUT || showProductForm || tab == TAB_REPORTS
 
     /** مسودة محلية ثابتة: خانات الدخول (عدا كلمة المرور) ونموذج
      * المنتج تبقى كما كُتبت حتى بعد إغلاق التطبيق وإعادة فتحه،
@@ -433,6 +442,9 @@ class MainActivity : Activity() {
                 val fetchedProducts = client.fetchProducts()
                 val fetchedDrivers = try { client.fetchDrivers() }
                     catch (e: Exception) { emptyList() }
+                var remitFailed = false
+                val fetchedRemittances = try { client.fetchRemittances() }
+                    catch (e: Exception) { remitFailed = true; emptyList() }
                 val fetchedStore = try { client.fetchStoreLocation() }
                     catch (e: Exception) { null }
                 runOnUiThread {
@@ -452,6 +464,8 @@ class MainActivity : Activity() {
                     orders = fetchedOrders
                     products = fetchedProducts
                     drivers = fetchedDrivers
+                    remittances = fetchedRemittances
+                    remittancesError = remitFailed
                     if (fetchedStore != null) {
                         storeLat = fetchedStore.first
                         storeLng = fetchedStore.second
@@ -559,10 +573,13 @@ class MainActivity : Activity() {
                     TAB_ORDERS to "الطلبات (${orders.size})",
                     TAB_PRODUCTS to "الأصناف (${products.size})",
                     TAB_DRIVERS to "التوصيل (${drivers.count { it.approved }})",
+                    TAB_REPORTS to "التقارير",
                     TAB_ACCOUNT to "حسابي"
                 ).forEach { (id, label) ->
                     val button = if (tab == id) primaryButton(label) { tab = id; render() }
                     else softButton(label) { tab = id; render() }
+                    button.textSize = 13f
+                    button.setPadding(dp(2), dp(6), dp(2), dp(6))
                     tabs.addWeighted(button)
                 }
                 root.addView(tabs)
@@ -570,6 +587,7 @@ class MainActivity : Activity() {
                     TAB_ORDERS -> renderOrders(content)
                     TAB_PRODUCTS -> renderProducts(content)
                     TAB_DRIVERS -> renderDrivers(content)
+                    TAB_REPORTS -> renderReports(content)
                     else -> renderAccount(content)
                 }
             }
@@ -1251,6 +1269,251 @@ class MainActivity : Activity() {
         return card
     }
 
+
+    // ---------- التقارير والحسابات وكشف العجز ----------
+
+    private fun shareReport(subject: String, body: String, type: String) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            this.type = type
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, body)
+        }
+        try {
+            startActivity(Intent.createChooser(intent, "مشاركة التقرير"))
+        } catch (e: Exception) {
+            toast("لا يوجد تطبيق مشاركة متاح.")
+        }
+    }
+
+    private fun renderReports(content: LinearLayout) {
+        val report = ReportLogic.compute(
+            orders, remittances, reportMonthly, reportAnchor)
+        val periodLabel = ReportLogic.label(reportMonthly, reportAnchor)
+        content.addFull(text("التقارير والحسابات", 20f, Palette.DEEP, bold = true))
+        val toggle = row()
+        toggle.addWeighted(
+            if (!reportMonthly) primaryButton("يومي") {
+                reportMonthly = false; render()
+            } else softButton("يومي") { reportMonthly = false; render() })
+        toggle.addWeighted(
+            if (reportMonthly) primaryButton("شهري") {
+                reportMonthly = true; render()
+            } else softButton("شهري") { reportMonthly = true; render() })
+        content.addFull(toggle, 10)
+        val nav = row()
+        nav.addWeighted(softButton("◀ السابق") {
+            reportAnchor = ReportLogic.shift(reportMonthly, reportAnchor, -1)
+            render()
+        })
+        nav.addWeighted(text(periodLabel, 16f, Palette.INK, bold = true,
+            gravity = Gravity.CENTER))
+        nav.addWeighted(softButton("التالي ▶") {
+            reportAnchor = ReportLogic.shift(reportMonthly, reportAnchor, 1)
+            render()
+        })
+        content.addFull(nav, 8)
+        content.addFull(softButton("اليوم / الشهر الحالي") {
+            reportAnchor = System.currentTimeMillis(); render()
+        }, 6)
+        if (remittancesError) {
+            val warn = card()
+            warn.addFull(text(
+                "⚠️ سجل التوريدات غير متاح بعد: يحتاج نشر قواعد " +
+                    "Firestore الجديدة من المتصفح. تقارير الطلبات " +
+                    "والتحصيل والعجز أدناه تعمل من الطلبات نفسها، " +
+                    "وتسجيل التوريد يعمل فور نشر القواعد.",
+                14f, Palette.RED))
+            content.addView(warn)
+        }
+        val summary = card()
+        summary.addFull(text("ملخص $periodLabel", 17f, Palette.DEEP, bold = true))
+        summary.addFull(text(
+            "الطلبات: ${report.orders.size} • المسلّمة: " +
+                "${report.deliveredOrders.size} • الملغية: " +
+                "${report.cancelledCount}", 15f, Palette.INK), 6)
+        summary.addFull(text(
+            "إجمالي المبيعات: ${WaterLogic.formatPrice(report.sales)}" +
+                " • مبيعات المسلّمة: " +
+                WaterLogic.formatPrice(report.deliveredSales),
+            15f, Palette.INK), 4)
+        summary.addFull(text(
+            "المحصّل عند التسليم: " +
+                WaterLogic.formatPrice(report.collected) +
+                " • المورّد: " + WaterLogic.formatPrice(report.remitted) +
+                " • غير المورّد: " +
+                WaterLogic.formatPrice(report.unremitted),
+            15f, Palette.INK), 4)
+        summary.addFull(text(
+            "المعلّق غير المسلّم: ${report.pendingCount} طلبًا – " +
+                WaterLogic.formatPrice(report.pendingAmount),
+            15f, Palette.ORANGE, bold = true), 4)
+        summary.addFull(text(
+            "إجمالي العجز: " + WaterLogic.formatPrice(report.totalDeficit) +
+                " (عجز تحصيل " +
+                WaterLogic.formatPrice(report.shortageAmount) +
+                " + محصّل لم يُورّد)",
+            16f, if (report.totalDeficit > 0.001) Palette.RED
+            else Palette.GREEN, bold = true), 4)
+        val shareRow = row()
+        shareRow.addWeighted(primaryButton("مشاركة نصًا") {
+            shareReport("تقرير مياه وقاص – $periodLabel",
+                ReportLogic.textReport(report, periodLabel), "text/plain")
+        })
+        shareRow.addWeighted(softButton("مشاركة CSV") {
+            shareReport("تقرير مياه وقاص – $periodLabel",
+                ReportLogic.csvReport(report, periodLabel), "text/csv")
+        })
+        summary.addFull(shareRow, 10)
+        content.addView(summary)
+
+        if (report.topItems.isNotEmpty()) {
+            val itemsCard = card()
+            itemsCard.addFull(text("أفضل الأصناف مبيعًا", 17f,
+                Palette.DEEP, bold = true))
+            report.topItems.forEach { item ->
+                itemsCard.addFull(text(
+                    "• ${item.name} × ${item.quantity} = " +
+                        WaterLogic.formatPrice(item.value),
+                    15f, Palette.INK), 4)
+            }
+            content.addView(itemsCard)
+        }
+
+        val driversCard = card()
+        driversCard.addFull(text("حسابات المناديب في الفترة", 17f,
+            Palette.DEEP, bold = true))
+        if (report.driverAccounts.isEmpty()) {
+            driversCard.addFull(text(
+                "لا تحصيل ولا توريد في هذه الفترة.", 15f, Palette.MUTED), 6)
+        }
+        report.driverAccounts.forEach { account ->
+            val cumulative = ReportLogic.driverBalance(
+                orders, remittances, account.uid)
+            driversCard.addFull(text(
+                "🚚 ${account.name}: سلّم ${account.delivered} • حصّل " +
+                    WaterLogic.formatPrice(account.collected) + " • ورّد " +
+                    WaterLogic.formatPrice(account.remitted),
+                15f, Palette.INK, bold = true), 8)
+            driversCard.addFull(text(
+                "رصيد الفترة/العجز: " +
+                    WaterLogic.formatPrice(account.balance) +
+                    " • الرصيد التراكمي الكلي: " +
+                    WaterLogic.formatPrice(cumulative),
+                15f, if (account.balance > 0.001 || cumulative > 0.001)
+                    Palette.RED else Palette.GREEN, bold = true), 2)
+            driversCard.addFull(softButton("تسجيل توريد من ${account.name}") {
+                remitDriverUid = account.uid; render()
+            }, 4)
+        }
+        content.addView(driversCard)
+
+        val shortageCard = card()
+        shortageCard.addFull(text("كشف العجز", 17f, Palette.DEEP, bold = true))
+        if (report.shortageOrders.isEmpty() &&
+            report.driverAccounts.none { it.balance > 0.001 }) {
+            shortageCard.addFull(text("لا عجز في هذه الفترة. ✅",
+                15f, Palette.GREEN, bold = true), 6)
+        }
+        report.shortageOrders.forEach { order ->
+            shortageCard.addFull(softButton(
+                "طلب ${order.customerName}: إجمالي " +
+                    WaterLogic.formatPrice(order.total) + "، حُصّل " +
+                    WaterLogic.formatPrice(order.collectedAmount) +
+                    "، العجز " + WaterLogic.formatPrice(
+                        order.total - order.collectedAmount),
+                Palette.RED) {
+                statusFilter = WaterOrder.STATUS_DELIVERED
+                tab = TAB_ORDERS; render()
+            }, 6)
+        }
+        report.driverAccounts.filter { it.balance > 0.001 }.forEach {
+            shortageCard.addFull(softButton(
+                "مندوب ${it.name}: محصّل لم يُورّد " +
+                    WaterLogic.formatPrice(it.balance), Palette.RED) {
+                remitDriverUid = it.uid; render()
+            }, 6)
+        }
+        content.addView(shortageCard)
+
+        // تسجيل توريد
+        val remitCard = card()
+        remitCard.addFull(text("تسجيل توريد من مندوب", 17f,
+            Palette.DEEP, bold = true))
+        val approvedDrivers = drivers.filter { it.approved }
+        if (approvedDrivers.isEmpty()) {
+            remitCard.addFull(text("لا مناديب معتمدون بعد.",
+                15f, Palette.MUTED), 6)
+        } else {
+            if (remitDriverUid.isBlank() ||
+                approvedDrivers.none { it.uid == remitDriverUid }) {
+                remitDriverUid = approvedDrivers.first().uid
+            }
+            approvedDrivers.forEach { driver ->
+                val balance = ReportLogic.driverBalance(
+                    orders, remittances, driver.uid)
+                val label = "${driver.name} – رصيده " +
+                    WaterLogic.formatPrice(balance)
+                remitCard.addFull(
+                    if (remitDriverUid == driver.uid)
+                        primaryButton(label) { }
+                    else softButton(label) {
+                        remitDriverUid = driver.uid; render()
+                    }, 6)
+            }
+            val amountInput = bindInput(
+                input("مبلغ التوريد بالريال", numeric = true), remitAmount
+            ) { remitAmount = it }
+            val noteInput = bindInput(
+                input("ملاحظة (اختيارية)"), remitNote
+            ) { remitNote = it }
+            remitCard.addFull(amountInput, 10)
+            remitCard.addFull(noteInput, 8)
+            remitCard.addFull(primaryButton("تسجيل التوريد") {
+                val amount = amountInput.text.toString().trim()
+                    .toDoubleOrNull()
+                val driver = approvedDrivers
+                    .firstOrNull { it.uid == remitDriverUid }
+                if (driver == null || amount == null || amount <= 0) {
+                    toast("اختر المندوب وأدخل مبلغ توريد صحيحًا.")
+                    return@primaryButton
+                }
+                val note = noteInput.text.toString().trim()
+                runTask(action = {
+                    try {
+                        client.createRemittance(
+                            driver.uid, driver.name, amount, note)
+                    } catch (e: FirebaseException) {
+                        throw FirebaseException(
+                            "تعذر تسجيل التوريد؛ يلزم نشر قواعد " +
+                                "Firestore الجديدة من المتصفح أولًا. " +
+                                (e.message ?: ""))
+                    }
+                    "سُجّل توريد ${WaterLogic.formatPrice(amount)} " +
+                        "من ${driver.name} ونقص عجزه فورًا."
+                }, onSuccess = {
+                    remitAmount = ""; remitNote = ""
+                    refresh(false)
+                })
+            }, 12)
+        }
+        content.addView(remitCard)
+
+        val logCard = card()
+        logCard.addFull(text("سجل التوريدات", 17f, Palette.DEEP, bold = true))
+        if (remittances.isEmpty()) {
+            logCard.addFull(text("لا توريدات مسجلة بعد.",
+                15f, Palette.MUTED), 6)
+        }
+        remittances.take(30).forEach { r ->
+            logCard.addFull(text(
+                "• ${formatDate(r.createdAt)} – ${r.driverName}: " +
+                    WaterLogic.formatPrice(r.amount) +
+                    if (r.note.isNotBlank()) " (${r.note})" else "",
+                14f, Palette.INK), 4)
+        }
+        content.addView(logCard)
+    }
+
     private fun renderAccount(content: LinearLayout) {
         content.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_launcher)
@@ -1361,6 +1624,7 @@ class MainActivity : Activity() {
         private const val TAB_PRODUCTS = 1
         private const val TAB_ACCOUNT = 2
         private const val TAB_DRIVERS = 3
+        private const val TAB_REPORTS = 4
         private const val STATE_LOADING = 0
         private const val STATE_SIGNED_OUT = 1
         private const val STATE_UNCLAIMED = 2
