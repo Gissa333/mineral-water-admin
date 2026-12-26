@@ -69,7 +69,11 @@ class MainActivity : Activity() {
     private var statusFilter: String? = null
     private var loadError: String? = null
     private var editingProduct: WaterProduct? = null
+    private var editingProductId: String? = null
     private var showProductForm = false
+    // خانات النموذج الحالية لحصاد نصها قبل أي إعادة رسم، حتى لو
+    // لم يصل آخر حرف مكتوب إلى حالة المسودة بعد.
+    private val currentInputs = mutableListOf<Pair<EditText, (String) -> Unit>>()
     private var showSplash = true
     private val knownOrderIds = mutableSetOf<String>()
     private var firstOrdersLoad = true
@@ -89,17 +93,20 @@ class MainActivity : Activity() {
 
     private val poller = object : Runnable {
         override fun run() {
-            if (adminState == STATE_ADMIN) refresh(silent = true)
+            // أثناء فتح نموذج منتج لا تحديث واجهة ولا بيانات إطلاقًا؛
+            // خدمة الاستقبال والنغمة تعملان في الخلفية دون مس الواجهة،
+            // وتُحدّث البيانات بعد إغلاق النموذج.
+            if (adminState == STATE_ADMIN && !showProductForm) refresh(silent = true)
             handler.postDelayed(this, 8_000L)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        loadPersistentDraft()
         if (savedInstanceState != null) {
             authRegistering = savedInstanceState.getBoolean("authRegistering")
             authEmail = savedInstanceState.getString("authEmail") ?: ""
-            authPassword = savedInstanceState.getString("authPassword") ?: ""
             draftName = savedInstanceState.getString("draftName") ?: ""
             draftSize = savedInstanceState.getString("draftSize") ?: ""
             draftPrice = savedInstanceState.getString("draftPrice") ?: ""
@@ -108,6 +115,7 @@ class MainActivity : Activity() {
             draftIcon = savedInstanceState.getString("draftIcon") ?: "💧"
             draftAvailable = savedInstanceState.getBoolean("draftAvailable", true)
             showProductForm = savedInstanceState.getBoolean("showProductForm")
+            editingProductId = savedInstanceState.getString("editingProductId")
         }
         client = FirebaseClient(this)
         OrderAlerts.createChannels(this)
@@ -133,9 +141,11 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent?.getBooleanExtra(OrderAlerts.EXTRA_OPEN_ORDERS, false) == true) {
-            tab = TAB_ORDERS
-            render()
-            if (adminState == STATE_ADMIN) refresh(silent = true)
+            if (!formOpen()) {
+                tab = TAB_ORDERS
+                render()
+            }
+            if (adminState == STATE_ADMIN && !showProductForm) refresh(silent = true)
         }
     }
 
@@ -159,7 +169,7 @@ class MainActivity : Activity() {
                 .setNegativeButton("لاحقًا", null)
                 .show()
         }
-        render()
+        render(background = true)
     }
 
     private fun notificationsAllowed(): Boolean =
@@ -203,7 +213,6 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
         outState.putBoolean("authRegistering", authRegistering)
         outState.putString("authEmail", authEmail)
-        outState.putString("authPassword", authPassword)
         outState.putString("draftName", draftName)
         outState.putString("draftSize", draftSize)
         outState.putString("draftPrice", draftPrice)
@@ -212,6 +221,54 @@ class MainActivity : Activity() {
         outState.putString("draftIcon", draftIcon)
         outState.putBoolean("draftAvailable", draftAvailable)
         outState.putBoolean("showProductForm", showProductForm)
+        outState.putString("editingProductId", editingProductId)
+        persistDraft()
+    }
+
+    private fun formOpen(): Boolean =
+        adminState == STATE_SIGNED_OUT || showProductForm
+
+    /** مسودة محلية ثابتة: خانات الدخول (عدا كلمة المرور) ونموذج
+     * المنتج تبقى كما كُتبت حتى بعد إغلاق التطبيق وإعادة فتحه،
+     * ولا تُمسح إلا بعد حفظ ناجح. */
+    private fun persistDraft() {
+        getSharedPreferences(PREFS_DRAFT, MODE_PRIVATE).edit()
+            .putBoolean("authRegistering", authRegistering)
+            .putString("authEmail", authEmail)
+            .putString("draftName", draftName)
+            .putString("draftSize", draftSize)
+            .putString("draftPrice", draftPrice)
+            .putString("draftDescription", draftDescription)
+            .putString("draftImageUrl", draftImageUrl)
+            .putString("draftIcon", draftIcon)
+            .putBoolean("draftAvailable", draftAvailable)
+            .putBoolean("showProductForm", showProductForm)
+            .putString("editingProductId", editingProductId)
+            .apply()
+    }
+
+    private fun loadPersistentDraft() {
+        val prefs = getSharedPreferences(PREFS_DRAFT, MODE_PRIVATE)
+        authRegistering = prefs.getBoolean("authRegistering", false)
+        authEmail = prefs.getString("authEmail", "") ?: ""
+        draftName = prefs.getString("draftName", "") ?: ""
+        draftSize = prefs.getString("draftSize", "") ?: ""
+        draftPrice = prefs.getString("draftPrice", "") ?: ""
+        draftDescription = prefs.getString("draftDescription", "") ?: ""
+        draftImageUrl = prefs.getString("draftImageUrl", "") ?: ""
+        draftIcon = prefs.getString("draftIcon", "💧") ?: "💧"
+        draftAvailable = prefs.getBoolean("draftAvailable", true)
+        showProductForm = prefs.getBoolean("showProductForm", false)
+        editingProductId = prefs.getString("editingProductId", null)
+        if (showProductForm) tab = TAB_PRODUCTS
+    }
+
+    private fun clearProductDraft() {
+        draftName = ""; draftSize = ""; draftPrice = ""
+        draftDescription = ""; draftImageUrl = ""
+        draftIcon = "💧"; draftAvailable = true
+        editingProductId = null
+        persistDraft()
     }
 
     /** يربط خانة إدخال بحالة ثابتة: كل حرف يُحفظ فورًا، وأي
@@ -219,12 +276,22 @@ class MainActivity : Activity() {
     private fun bindInput(field: EditText, value: String, save: (String) -> Unit): EditText {
         field.setText(value)
         field.setSelection(field.text.length)
+        currentInputs.add(field to save)
         field.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(s: Editable?) { save(s?.toString() ?: "") }
+            override fun afterTextChanged(s: Editable?) {
+                save(s?.toString() ?: "")
+                persistDraft()
+            }
         })
         return field
+    }
+
+    /** حصاد نص الخانات الحالية قبل هدم شجرة العرض، فلا يضيع حرف. */
+    private fun harvestInputs() {
+        currentInputs.forEach { (field, save) -> save(field.text?.toString() ?: "") }
+        currentInputs.clear()
     }
 
     private fun startProductDraft(existing: com.waqas.wateradmin.data.WaterProduct?) {
@@ -235,6 +302,8 @@ class MainActivity : Activity() {
         draftImageUrl = existing?.imageUrl ?: ""
         draftIcon = existing?.icon ?: "💧"
         draftAvailable = existing?.available ?: true
+        editingProductId = existing?.id
+        persistDraft()
     }
 
     // ---------- الحالة والبيانات ----------
@@ -296,15 +365,18 @@ class MainActivity : Activity() {
                     orders = fetchedOrders
                     products = fetchedProducts
                     loadError = null
-                    // لا تُعد رسم الشاشة أثناء كتابة منتج حتى لا
-                    // تُمسح الخانات أو يضيع التركيز.
-                    if (!silent || !showProductForm) render()
+                    if (editingProduct == null && editingProductId != null) {
+                        editingProduct = fetchedProducts
+                            .firstOrNull { it.id == editingProductId }
+                    }
+                    // تحديث البيانات لا يعيد رسم نموذج مفتوح أبدًا.
+                    if (silent) render(background = true) else render()
                 }
             } catch (e: FirebaseException) {
                 runOnUiThread {
                     if (!silent) {
                         loadError = e.message
-                        render()
+                        render(background = true)
                     }
                 }
             }
@@ -327,7 +399,11 @@ class MainActivity : Activity() {
 
     // ---------- الرسم ----------
 
-    private fun render() {
+    private fun render(background: Boolean = false) {
+        // أي إعادة رسم من الخلفية أثناء فتح نموذج إدخال تُلغى تمامًا:
+        // لا تُهدم الخانات ولا يضيع التركيز ولا تُغلق لوحة المفاتيح.
+        if (background && formOpen() && !showSplash) return
+        harvestInputs()
         if (showSplash) {
             val frame = FrameLayout(this)
             frame.addView(
@@ -426,6 +502,7 @@ class MainActivity : Activity() {
         }
         val form = column(0)
         fun drawForm() {
+            harvestInputs()
             form.removeAllViews()
             form.addFull(
                 text(
@@ -462,6 +539,7 @@ class MainActivity : Activity() {
                 if (authRegistering) "لدي حساب، تسجيل الدخول" else "أول مرة؟ إنشاء حساب التحكم"
             ) {
                 authRegistering = !authRegistering
+                persistDraft()
                 drawForm()
             }, 10)
         }
@@ -606,9 +684,14 @@ class MainActivity : Activity() {
 
     private fun renderProducts(content: LinearLayout) {
         content.addFull(primaryButton("＋ إضافة منتج جديد") {
+            if (showProductForm) {
+                toast("أكمل النموذج الحالي أو ألغِه أولًا حتى لا تضيع كتابتك.")
+                return@primaryButton
+            }
             editingProduct = null
             startProductDraft(null)
             showProductForm = true
+            persistDraft()
             render()
         })
         content.addFull(space(12))
@@ -656,9 +739,14 @@ class MainActivity : Activity() {
         )
         val actions = row()
         actions.addWeighted(softButton("تعديل") {
+            if (showProductForm) {
+                toast("أكمل النموذج الحالي أو ألغِه أولًا حتى لا تضيع كتابتك.")
+                return@softButton
+            }
             editingProduct = product
             startProductDraft(product)
             showProductForm = true
+            persistDraft()
             render()
         })
         actions.addWeighted(softButton(
@@ -722,7 +810,10 @@ class MainActivity : Activity() {
             text = "متوفر في المتجر"
             textSize = 16f
             isChecked = draftAvailable
-            setOnCheckedChangeListener { _, checked -> draftAvailable = checked }
+            setOnCheckedChangeListener { _, checked ->
+                draftAvailable = checked
+                persistDraft()
+            }
         }
         card.addFull(nameInput, 10)
         card.addFull(sizeInput, 8)
@@ -742,7 +833,7 @@ class MainActivity : Activity() {
             }
             val now = System.currentTimeMillis()
             val product = WaterProduct(
-                id = existing?.id ?: "",
+                id = existing?.id ?: editingProductId ?: "",
                 name = name, size = size,
                 description = descInput.text.toString().trim(),
                 price = price,
@@ -754,7 +845,7 @@ class MainActivity : Activity() {
                 updatedAt = now
             )
             runTask(action = {
-                if (existing == null) {
+                if (product.id.isBlank()) {
                     client.createProduct(product)
                     "أُضيف المنتج وظهر في المتجر."
                 } else {
@@ -764,12 +855,14 @@ class MainActivity : Activity() {
             }, onSuccess = {
                 showProductForm = false
                 editingProduct = null
+                clearProductDraft()
                 refresh(false)
             })
         })
         actions.addWeighted(softButton("إلغاء", Palette.RED) {
             showProductForm = false
             editingProduct = null
+            persistDraft()
             render()
         })
         card.addFull(actions, 12)
@@ -870,5 +963,6 @@ class MainActivity : Activity() {
         private const val STATE_UNCLAIMED = 2
         private const val STATE_NOT_ADMIN = 3
         private const val STATE_ADMIN = 4
+        private const val PREFS_DRAFT = "form_draft"
     }
 }
