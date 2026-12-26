@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.content.Intent
 import android.net.Uri
+import android.provider.MediaStore
 import android.provider.Settings
 import android.os.Build
 import android.os.Bundle
@@ -32,6 +33,7 @@ import com.waqas.wateradmin.notify.OrderAlerts
 import com.waqas.wateradmin.notify.OrderWatchService
 import com.waqas.wateradmin.ui.LocationHelper
 import com.waqas.wateradmin.ui.Palette
+import com.waqas.wateradmin.ui.ProductImage
 import com.waqas.wateradmin.ui.addFull
 import com.waqas.wateradmin.ui.addWeighted
 import com.waqas.wateradmin.ui.card
@@ -93,6 +95,7 @@ class MainActivity : Activity() {
     private var draftPrice = ""
     private var draftDescription = ""
     private var draftImageUrl = ""
+    private var draftImageData = ""
     private var draftIcon = "💧"
     private var draftAvailable = true
 
@@ -116,7 +119,7 @@ class MainActivity : Activity() {
             draftSize = savedInstanceState.getString("draftSize") ?: ""
             draftPrice = savedInstanceState.getString("draftPrice") ?: ""
             draftDescription = savedInstanceState.getString("draftDescription") ?: ""
-            draftImageUrl = savedInstanceState.getString("draftImageUrl") ?: ""
+            draftImageUrl = savedInstanceState.getString("draftImageUrl") ?: draftImageUrl
             draftIcon = savedInstanceState.getString("draftIcon") ?: "💧"
             draftAvailable = savedInstanceState.getBoolean("draftAvailable", true)
             showProductForm = savedInstanceState.getBoolean("showProductForm")
@@ -181,6 +184,54 @@ class MainActivity : Activity() {
         render(background = true)
     }
 
+    @Deprecated("deprecated")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        when (requestCode) {
+            REQUEST_PRODUCT_GALLERY -> {
+                val uri = data?.data
+                if (uri == null) {
+                    toast("لم تُختر صورة.")
+                    return
+                }
+                toast("جارٍ تجهيز صورة الصنف…")
+                executor.execute {
+                    val encoded = ProductImage.encodeUri(this, uri)
+                    runOnUiThread {
+                        if (encoded == null) {
+                            toast("تعذر قراءة هذه الصورة، اختر صورة أخرى.")
+                        } else {
+                            draftImageData = encoded
+                            draftImageUrl = ""
+                            persistDraft()
+                            toast("أُرفقت صورة الصنف، وستُرفع معه عند الحفظ.")
+                            render()
+                        }
+                    }
+                }
+            }
+            REQUEST_PRODUCT_CAMERA -> {
+                @Suppress("DEPRECATION")
+                val bitmap = data?.extras?.get("data") as? android.graphics.Bitmap
+                if (bitmap == null) {
+                    toast("لم تصل صورة من الكاميرا.")
+                    return
+                }
+                executor.execute {
+                    val encoded = ProductImage.encodeBitmap(bitmap)
+                    runOnUiThread {
+                        draftImageData = encoded
+                        draftImageUrl = ""
+                        persistDraft()
+                        toast("أُرفقت صورة الصنف، وستُرفع معه عند الحفظ.")
+                        render()
+                    }
+                }
+            }
+        }
+    }
+
     private fun captureStoreLocation() {
         toast("جارٍ التقاط موقع المتجر…")
         LocationHelper.currentLocation(this,
@@ -241,7 +292,7 @@ class MainActivity : Activity() {
         outState.putString("draftSize", draftSize)
         outState.putString("draftPrice", draftPrice)
         outState.putString("draftDescription", draftDescription)
-        outState.putString("draftImageUrl", draftImageUrl)
+        outState.putString("draftImageUrl", if (ProductImage.isDataImage(draftImageUrl)) "" else draftImageUrl)
         outState.putString("draftIcon", draftIcon)
         outState.putBoolean("draftAvailable", draftAvailable)
         outState.putBoolean("showProductForm", showProductForm)
@@ -264,6 +315,7 @@ class MainActivity : Activity() {
             .putString("draftPrice", draftPrice)
             .putString("draftDescription", draftDescription)
             .putString("draftImageUrl", draftImageUrl)
+            .putString("draftImageData", draftImageData)
             .putString("draftIcon", draftIcon)
             .putBoolean("draftAvailable", draftAvailable)
             .putBoolean("showProductForm", showProductForm)
@@ -280,6 +332,7 @@ class MainActivity : Activity() {
         draftPrice = prefs.getString("draftPrice", "") ?: ""
         draftDescription = prefs.getString("draftDescription", "") ?: ""
         draftImageUrl = prefs.getString("draftImageUrl", "") ?: ""
+        draftImageData = prefs.getString("draftImageData", "") ?: ""
         draftIcon = prefs.getString("draftIcon", "💧") ?: "💧"
         draftAvailable = prefs.getBoolean("draftAvailable", true)
         showProductForm = prefs.getBoolean("showProductForm", false)
@@ -289,7 +342,7 @@ class MainActivity : Activity() {
 
     private fun clearProductDraft() {
         draftName = ""; draftSize = ""; draftPrice = ""
-        draftDescription = ""; draftImageUrl = ""
+        draftDescription = ""; draftImageUrl = ""; draftImageData = ""
         draftIcon = "💧"; draftAvailable = true
         editingProductId = null
         persistDraft()
@@ -323,7 +376,13 @@ class MainActivity : Activity() {
         draftSize = existing?.size ?: ""
         draftPrice = existing?.price?.toString() ?: ""
         draftDescription = existing?.description ?: ""
-        draftImageUrl = existing?.imageUrl ?: ""
+        if (existing != null && ProductImage.isDataImage(existing.imageUrl)) {
+            draftImageData = existing.imageUrl
+            draftImageUrl = ""
+        } else {
+            draftImageData = ""
+            draftImageUrl = existing?.imageUrl ?: ""
+        }
         draftIcon = existing?.icon ?: "💧"
         draftAvailable = existing?.available ?: true
         editingProductId = existing?.id
@@ -983,7 +1042,7 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setImageResource(R.drawable.ic_launcher)
         }
-        if (product.imageUrl.isNotBlank()) loadRemoteImage(product.imageUrl, iconView)
+        ProductImage.loadInto(product.imageUrl, iconView)
         top.addView(iconView)
         val titles = column(0).apply { setPadding(dp(12), 0, dp(12), 0) }
         titles.addFull(text("${product.icon} ${product.name}", 17f, Palette.INK, bold = true))
@@ -1068,6 +1127,15 @@ class MainActivity : Activity() {
         val imageInput = bindInput(
             input("رابط صورة المنتج (اختياري)"), draftImageUrl
         ) { draftImageUrl = it }
+        val preview = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(190)
+            )
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageResource(R.drawable.design)
+        }
+        val previewValue = draftImageData.ifBlank { draftImageUrl }
+        if (previewValue.isNotBlank()) ProductImage.loadInto(previewValue, preview)
         val iconInput = bindInput(
             input("أيقونة (رمز واحد)"), draftIcon
         ) { draftIcon = it }
@@ -1084,6 +1152,55 @@ class MainActivity : Activity() {
         card.addFull(sizeInput, 8)
         card.addFull(priceInput, 8)
         card.addFull(descInput, 8)
+        card.addFull(
+            text("صورة الصنف", 16f, Palette.INK, bold = true), 10
+        )
+        card.addFull(preview, 8)
+        val imageActions = row()
+        imageActions.addWeighted(primaryButton("🖼️ رفع صورة من المعرض") {
+            harvestInputs()
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(
+                    Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "image/*"
+                    },
+                    REQUEST_PRODUCT_GALLERY
+                )
+            } catch (e: Exception) {
+                toast("المعرض غير متاح في هذا الهاتف.")
+            }
+        })
+        imageActions.addWeighted(softButton("📷 تصوير") {
+            harvestInputs()
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(
+                    Intent(MediaStore.ACTION_IMAGE_CAPTURE),
+                    REQUEST_PRODUCT_CAMERA
+                )
+            } catch (e: Exception) {
+                toast("الكاميرا غير متاحة في هذا الهاتف.")
+            }
+        })
+        if (previewValue.isNotBlank()) {
+            imageActions.addWeighted(softButton("إزالة الصورة", Palette.RED) {
+                draftImageData = ""
+                draftImageUrl = ""
+                persistDraft()
+                render()
+            })
+        }
+        card.addFull(imageActions, 8)
+        card.addFull(
+            text(
+                if (draftImageData.isNotBlank())
+                    "الصورة مرفقة ومحفوظة في المسودة، وستظهر في المتجر عند حفظ الصنف."
+                else "ارفع صورة الصنف من المعرض أو صوّرها، أو اترك رابط صورة اختياريًا.",
+                14f, Palette.MUTED
+            ), 6
+        )
         card.addFull(imageInput, 8)
         card.addFull(iconInput, 8)
         card.addFull(availableSwitch, 8)
@@ -1103,7 +1220,7 @@ class MainActivity : Activity() {
                 description = descInput.text.toString().trim(),
                 price = price,
                 available = availableSwitch.isChecked,
-                imageUrl = imageInput.text.toString().trim(),
+                imageUrl = draftImageData.ifBlank { imageInput.text.toString().trim() },
                 icon = iconInput.text.toString().trim().ifBlank { "💧" },
                 sortOrder = existing?.sortOrder ?: (products.size + 1),
                 createdAt = existing?.createdAt ?: now,
@@ -1250,5 +1367,7 @@ class MainActivity : Activity() {
         private const val STATE_NOT_ADMIN = 3
         private const val STATE_ADMIN = 4
         private const val PREFS_DRAFT = "form_draft"
+        private const val REQUEST_PRODUCT_GALLERY = 41
+        private const val REQUEST_PRODUCT_CAMERA = 42
     }
 }
