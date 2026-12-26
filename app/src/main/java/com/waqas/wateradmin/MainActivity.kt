@@ -3,11 +3,11 @@ package com.waqas.wateradmin
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
-import android.media.RingtoneManager
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -19,12 +19,13 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.Switch
-import android.app.Notification
 import com.waqas.wateradmin.data.WaterLogic
 import com.waqas.wateradmin.data.WaterOrder
 import com.waqas.wateradmin.data.WaterProduct
 import com.waqas.wateradmin.net.FirebaseClient
 import com.waqas.wateradmin.net.FirebaseException
+import com.waqas.wateradmin.notify.OrderAlerts
+import com.waqas.wateradmin.notify.OrderWatchService
 import com.waqas.wateradmin.ui.Palette
 import com.waqas.wateradmin.ui.addFull
 import com.waqas.wateradmin.ui.addWeighted
@@ -80,7 +81,10 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         client = FirebaseClient(this)
-        createNotificationChannel()
+        OrderAlerts.createChannels(this)
+        if (intent?.getBooleanExtra(OrderAlerts.EXTRA_OPEN_ORDERS, false) == true) {
+            tab = TAB_ORDERS
+        }
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -94,6 +98,70 @@ class MainActivity : Activity() {
             render()
         }, 1_500L)
         handler.postDelayed(poller, 8_000L)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent?.getBooleanExtra(OrderAlerts.EXTRA_OPEN_ORDERS, false) == true) {
+            tab = TAB_ORDERS
+            render()
+            if (adminState == STATE_ADMIN) refresh(silent = true)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 7 &&
+            grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED
+        ) {
+            AlertDialog.Builder(this)
+                .setTitle("إشعارات الطلبات متوقفة")
+                .setMessage(
+                    "لن تصلك نغمة الطلب القوية عند طلب عميل من تطبيق المتجر. " +
+                        "فعّل الإشعارات من إعدادات الهاتف: التطبيقات ← " +
+                        "وقاص – تحكم المياه ← الإشعارات ← السماح."
+                )
+                .setPositiveButton("فتح إعدادات التطبيق") { _, _ ->
+                    openNotificationSettings()
+                }
+                .setNegativeButton("لاحقًا", null)
+                .show()
+        }
+        render()
+    }
+
+    private fun notificationsAllowed(): Boolean =
+        Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun openNotificationSettings() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            )
+        } catch (e: Exception) {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        }
+    }
+
+    private fun signOut() {
+        OrderWatchService.stop(this)
+        client.signOut()
+        orders = emptyList()
+        products = emptyList()
+        knownOrderIds.clear()
+        firstOrdersLoad = true
+        checkAdminState()
     }
 
     override fun onDestroy() {
@@ -122,7 +190,12 @@ class MainActivity : Activity() {
                         else -> STATE_NOT_ADMIN
                     }
                     render()
-                    if (adminState == STATE_ADMIN) refresh(silent = false)
+                    if (adminState == STATE_ADMIN) {
+                        if (OrderWatchService.isEnabled(this@MainActivity)) {
+                            OrderWatchService.start(this@MainActivity)
+                        }
+                        refresh(silent = false)
+                    }
                 }
             } catch (e: FirebaseException) {
                 runOnUiThread {
@@ -142,7 +215,14 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     val newOrders = fetchedOrders.filter { it.id !in knownOrderIds }
                     if (!firstOrdersLoad && newOrders.isNotEmpty()) {
-                        newOrders.forEach { notifyNewOrder(it) }
+                        // النغمة القوية والإشعار من خدمة الاستقبال،
+                        // وهنا تنبيه مرئي فقط حتى لا تتكرر النغمة.
+                        newOrders.forEach {
+                            toast(
+                                "طلب جديد من ${it.customerName} – " +
+                                    WaterLogic.formatPrice(it.total)
+                            )
+                        }
                     }
                     knownOrderIds.addAll(fetchedOrders.map { it.id })
                     firstOrdersLoad = false
@@ -174,43 +254,6 @@ class MainActivity : Activity() {
                 runOnUiThread { toast(e.message ?: "تعذر إتمام العملية.") }
             }
         }
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID, "طلبات مياه جديدة", NotificationManager.IMPORTANCE_HIGH
-            ).apply { description = "تنبيه عند وصول طلب عميل جديد" }
-            getSystemService(NotificationManager::class.java)
-                .createNotificationChannel(channel)
-        }
-    }
-
-    private fun notifyNewOrder(order: WaterOrder) {
-        toast("طلب جديد من ${order.customerName} – ${WaterLogic.formatPrice(order.total)}")
-        try {
-            RingtoneManager.getRingtone(
-                this, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            )?.play()
-        } catch (e: Exception) {
-            // التنبيه المرئي يكفي عند تعذر الصوت
-        }
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION") Notification.Builder(this)
-        }
-        val notification = builder
-            .setSmallIcon(R.drawable.ic_launcher)
-            .setContentTitle("طلب مياه جديد")
-            .setContentText(
-                "${order.customerName} – ${WaterLogic.formatPrice(order.total)}"
-            )
-            .setStyle(Notification.BigTextStyle().bigText(order.itemsText))
-            .setAutoCancel(true)
-            .build()
-        getSystemService(NotificationManager::class.java)
-            .notify(order.id.hashCode(), notification)
     }
 
     // ---------- الرسم ----------
@@ -377,7 +420,7 @@ class MainActivity : Activity() {
             }, onSuccess = { checkAdminState() })
         }, 16)
         content.addFull(softButton("تسجيل الخروج", Palette.RED) {
-            client.signOut(); checkAdminState()
+            signOut()
         }, 10)
     }
 
@@ -390,11 +433,32 @@ class MainActivity : Activity() {
             )
         )
         content.addFull(softButton("تسجيل الخروج", Palette.RED) {
-            client.signOut(); checkAdminState()
+            signOut()
         }, 14)
     }
 
     private fun renderOrders(content: LinearLayout) {
+        if (!OrderWatchService.isEnabled(this)) {
+            content.addFull(
+                text(
+                    "استقبال الطلبات في الخلفية متوقف؛ لن تصلك نغمة عند " +
+                        "طلب جديد والتطبيق مغلق. شغّله من تبويب حسابي.",
+                    15f, Palette.RED, gravity = Gravity.CENTER
+                )
+            )
+            content.addFull(space(8))
+        } else if (!notificationsAllowed()) {
+            content.addFull(
+                text(
+                    "إذن الإشعارات غير مفعّل؛ فعّله حتى تصلك نغمة الطلب القوية.",
+                    15f, Palette.RED, gravity = Gravity.CENTER
+                )
+            )
+            content.addFull(softButton("تفعيل الإشعارات") {
+                openNotificationSettings()
+            }, 6)
+            content.addFull(space(8))
+        }
         if (loadError != null) {
             content.addFull(text(loadError!!, 15f, Palette.RED, gravity = Gravity.CENTER))
         }
@@ -649,14 +713,43 @@ class MainActivity : Activity() {
                 15f, Palette.INK, gravity = Gravity.CENTER
             ), 10
         )
+        val watchSwitch = Switch(this).apply {
+            text = "استقبال الطلبات ونغمة قوية عند طلب جديد"
+            textSize = 16f
+            isChecked = OrderWatchService.isEnabled(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                OrderWatchService.setEnabled(this@MainActivity, checked)
+                toast(
+                    if (checked) "يعمل استقبال الطلبات في الخلفية."
+                    else "توقف استقبال الطلبات في الخلفية."
+                )
+                render()
+            }
+        }
+        content.addFull(watchSwitch, 16)
+        content.addFull(
+            text(
+                "عند طلب عميل من تطبيق المتجر تصلك نغمة قوية واهتزاز " +
+                    "وإشعار يفتح الطلبات، حتى والتطبيق في الخلفية، ما دام " +
+                    "استقبال الطلبات مشغّلًا.",
+                14f, Palette.MUTED, gravity = Gravity.CENTER
+            ), 6
+        )
+        if (!notificationsAllowed()) {
+            content.addFull(
+                text(
+                    "إذن الإشعارات متوقف. فعّله من إعدادات الهاتف: " +
+                        "التطبيقات ← وقاص – تحكم المياه ← الإشعارات ← السماح.",
+                    15f, Palette.RED, gravity = Gravity.CENTER
+                ), 10
+            )
+            content.addFull(softButton("فتح إعدادات الإشعارات") {
+                openNotificationSettings()
+            }, 8)
+        }
         content.addFull(primaryButton("تحديث الآن") { refresh(false) }, 16)
         content.addFull(softButton("تسجيل الخروج", Palette.RED) {
-            client.signOut()
-            orders = emptyList()
-            products = emptyList()
-            knownOrderIds.clear()
-            firstOrdersLoad = true
-            checkAdminState()
+            signOut()
         }, 10)
     }
 
@@ -694,6 +787,5 @@ class MainActivity : Activity() {
         private const val STATE_UNCLAIMED = 2
         private const val STATE_NOT_ADMIN = 3
         private const val STATE_ADMIN = 4
-        private const val CHANNEL_ID = "water_new_orders"
     }
 }
