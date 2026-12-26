@@ -12,9 +12,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -71,6 +74,19 @@ class MainActivity : Activity() {
     private val knownOrderIds = mutableSetOf<String>()
     private var firstOrdersLoad = true
 
+    // حالة خانات النماذج محفوظة خارج شجرة العرض حتى لا يمسحها
+    // التحديث الدوري الذي يعيد رسم الشاشة أثناء الكتابة.
+    private var authRegistering = false
+    private var authEmail = ""
+    private var authPassword = ""
+    private var draftName = ""
+    private var draftSize = ""
+    private var draftPrice = ""
+    private var draftDescription = ""
+    private var draftImageUrl = ""
+    private var draftIcon = "💧"
+    private var draftAvailable = true
+
     private val poller = object : Runnable {
         override fun run() {
             if (adminState == STATE_ADMIN) refresh(silent = true)
@@ -80,6 +96,19 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            authRegistering = savedInstanceState.getBoolean("authRegistering")
+            authEmail = savedInstanceState.getString("authEmail") ?: ""
+            authPassword = savedInstanceState.getString("authPassword") ?: ""
+            draftName = savedInstanceState.getString("draftName") ?: ""
+            draftSize = savedInstanceState.getString("draftSize") ?: ""
+            draftPrice = savedInstanceState.getString("draftPrice") ?: ""
+            draftDescription = savedInstanceState.getString("draftDescription") ?: ""
+            draftImageUrl = savedInstanceState.getString("draftImageUrl") ?: ""
+            draftIcon = savedInstanceState.getString("draftIcon") ?: "💧"
+            draftAvailable = savedInstanceState.getBoolean("draftAvailable", true)
+            showProductForm = savedInstanceState.getBoolean("showProductForm")
+        }
         client = FirebaseClient(this)
         OrderAlerts.createChannels(this)
         if (intent?.getBooleanExtra(OrderAlerts.EXTRA_OPEN_ORDERS, false) == true) {
@@ -170,6 +199,44 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("authRegistering", authRegistering)
+        outState.putString("authEmail", authEmail)
+        outState.putString("authPassword", authPassword)
+        outState.putString("draftName", draftName)
+        outState.putString("draftSize", draftSize)
+        outState.putString("draftPrice", draftPrice)
+        outState.putString("draftDescription", draftDescription)
+        outState.putString("draftImageUrl", draftImageUrl)
+        outState.putString("draftIcon", draftIcon)
+        outState.putBoolean("draftAvailable", draftAvailable)
+        outState.putBoolean("showProductForm", showProductForm)
+    }
+
+    /** يربط خانة إدخال بحالة ثابتة: كل حرف يُحفظ فورًا، وأي
+     * إعادة رسم تستعيد النص كما هو بدل خانة فارغة. */
+    private fun bindInput(field: EditText, value: String, save: (String) -> Unit): EditText {
+        field.setText(value)
+        field.setSelection(field.text.length)
+        field.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) { save(s?.toString() ?: "") }
+        })
+        return field
+    }
+
+    private fun startProductDraft(existing: com.waqas.wateradmin.data.WaterProduct?) {
+        draftName = existing?.name ?: ""
+        draftSize = existing?.size ?: ""
+        draftPrice = existing?.price?.toString() ?: ""
+        draftDescription = existing?.description ?: ""
+        draftImageUrl = existing?.imageUrl ?: ""
+        draftIcon = existing?.icon ?: "💧"
+        draftAvailable = existing?.available ?: true
+    }
+
     // ---------- الحالة والبيانات ----------
 
     private fun checkAdminState() {
@@ -229,7 +296,9 @@ class MainActivity : Activity() {
                     orders = fetchedOrders
                     products = fetchedProducts
                     loadError = null
-                    render()
+                    // لا تُعد رسم الشاشة أثناء كتابة منتج حتى لا
+                    // تُمسح الخانات أو يضيع التركيز.
+                    if (!silent || !showProductForm) render()
                 }
             } catch (e: FirebaseException) {
                 runOnUiThread {
@@ -355,21 +424,24 @@ class MainActivity : Activity() {
         if (loadError != null) {
             content.addFull(text(loadError!!, 15f, Palette.RED, gravity = Gravity.CENTER))
         }
-        var registering = false
         val form = column(0)
         fun drawForm() {
             form.removeAllViews()
             form.addFull(
                 text(
-                    if (registering) "إنشاء حساب التحكم" else "دخول حساب التحكم",
+                    if (authRegistering) "إنشاء حساب التحكم" else "دخول حساب التحكم",
                     20f, Palette.DEEP, bold = true, gravity = Gravity.CENTER
                 )
             )
-            val emailInput = input("البريد الإلكتروني")
-            val passwordInput = input("كلمة المرور", password = true)
+            val emailInput = bindInput(
+                input("البريد الإلكتروني"), authEmail
+            ) { authEmail = it }
+            val passwordInput = bindInput(
+                input("كلمة المرور", password = true), authPassword
+            ) { authPassword = it }
             form.addFull(emailInput, 12)
             form.addFull(passwordInput, 8)
-            form.addFull(primaryButton(if (registering) "إنشاء الحساب" else "دخول") {
+            form.addFull(primaryButton(if (authRegistering) "إنشاء الحساب" else "دخول") {
                 val email = emailInput.text.toString().trim()
                 val password = passwordInput.text.toString()
                 if (email.isBlank() || password.isBlank()) {
@@ -377,19 +449,19 @@ class MainActivity : Activity() {
                     return@primaryButton
                 }
                 runTask(action = {
-                    if (registering) {
+                    if (authRegistering) {
                         client.signUp(email, password)
                         "أُنشئ حسابك."
                     } else {
                         client.signIn(email, password)
                         "مرحبًا بعودتك."
                     }
-                }, onSuccess = { checkAdminState() })
+                }, onSuccess = { authPassword = ""; checkAdminState() })
             }, 14)
             form.addFull(softButton(
-                if (registering) "لدي حساب، تسجيل الدخول" else "أول مرة؟ إنشاء حساب التحكم"
+                if (authRegistering) "لدي حساب، تسجيل الدخول" else "أول مرة؟ إنشاء حساب التحكم"
             ) {
-                registering = !registering
+                authRegistering = !authRegistering
                 drawForm()
             }, 10)
         }
@@ -535,6 +607,7 @@ class MainActivity : Activity() {
     private fun renderProducts(content: LinearLayout) {
         content.addFull(primaryButton("＋ إضافة منتج جديد") {
             editingProduct = null
+            startProductDraft(null)
             showProductForm = true
             render()
         })
@@ -584,6 +657,7 @@ class MainActivity : Activity() {
         val actions = row()
         actions.addWeighted(softButton("تعديل") {
             editingProduct = product
+            startProductDraft(product)
             showProductForm = true
             render()
         })
@@ -628,18 +702,27 @@ class MainActivity : Activity() {
                 18f, Palette.DEEP, bold = true
             )
         )
-        val nameInput = input("اسم المنتج", existing?.name ?: "")
-        val sizeInput = input("الحجم / العبوة (مثال: كرتون 600 مل × 30)", existing?.size ?: "")
-        val priceInput = input(
-            "السعر بالريال", existing?.price?.toString() ?: "", numeric = true
-        )
-        val descInput = input("الوصف", existing?.description ?: "", multiline = true)
-        val imageInput = input("رابط صورة المنتج (اختياري)", existing?.imageUrl ?: "")
-        val iconInput = input("أيقونة (رمز واحد)", existing?.icon ?: "💧")
+        val nameInput = bindInput(input("اسم المنتج"), draftName) { draftName = it }
+        val sizeInput = bindInput(
+            input("الحجم / العبوة (مثال: كرتون 600 مل × 30)"), draftSize
+        ) { draftSize = it }
+        val priceInput = bindInput(
+            input("السعر بالريال", numeric = true), draftPrice
+        ) { draftPrice = it }
+        val descInput = bindInput(
+            input("الوصف", multiline = true), draftDescription
+        ) { draftDescription = it }
+        val imageInput = bindInput(
+            input("رابط صورة المنتج (اختياري)"), draftImageUrl
+        ) { draftImageUrl = it }
+        val iconInput = bindInput(
+            input("أيقونة (رمز واحد)"), draftIcon
+        ) { draftIcon = it }
         val availableSwitch = Switch(this).apply {
             text = "متوفر في المتجر"
             textSize = 16f
-            isChecked = existing?.available ?: true
+            isChecked = draftAvailable
+            setOnCheckedChangeListener { _, checked -> draftAvailable = checked }
         }
         card.addFull(nameInput, 10)
         card.addFull(sizeInput, 8)
