@@ -896,14 +896,15 @@ class MainActivity : Activity() {
     }
 
     private fun showAssignDialog(order: WaterOrder) {
-        val approved = drivers.filter { it.approved }
+        // الإسناد للمندوب المعتمد المتصل أونلاين الآن فقط؛
+        // غير المتصل لا يظهر في القائمة أصلًا.
+        val approved = drivers.filter { it.approved && it.isOnlineNow() }
         if (approved.isEmpty()) {
-            toast("لا يوجد موظف توصيل معتمد بعد؛ اعتمد موظفًا من تبويب التوصيل.")
+            toast("لا يوجد مندوب متصل الآن؛ الإسناد يظهر فيه المتصلون فقط.")
             tab = TAB_DRIVERS; render(); return
         }
         val labels = approved.map {
-            "${it.name} – ${it.phone}" +
-                if (it.available) "" else " (غير متاح)"
+            "🟢 ${it.name} – ${it.phone} – متصل الآن"
         }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("إسناد الطلب لموظف توصيل")
@@ -953,9 +954,21 @@ class MainActivity : Activity() {
             )
             return
         }
-        drivers.forEach { driver ->
+        drivers.sortedWith(
+            compareByDescending<com.waqas.wateradmin.data.WaterDriver> { it.isOnlineNow() }
+                .thenBy { it.name }
+        ).forEach { driver ->
             val card = card()
             val top = row()
+            val photoView = android.widget.ImageView(this).apply {
+                setImageResource(R.drawable.ic_launcher)
+                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
+            }
+            if (driver.photo.isNotBlank()) {
+                com.waqas.wateradmin.ui.ProductImage.loadInto(driver.photo, photoView)
+            }
+            top.addView(photoView)
             top.addWeighted(text(driver.name, 18f, Palette.INK, bold = true))
             top.addView(
                 text(
@@ -965,8 +978,26 @@ class MainActivity : Activity() {
                 )
             )
             card.addView(top)
-            card.addFull(text("الجوال: ${driver.phone}", 15f, Palette.BLUE), 6)
-            card.addFull(text(driver.email, 14f, Palette.MUTED), 2)
+            val onlineNow = driver.isOnlineNow()
+            card.addFull(
+                text(
+                    if (onlineNow) "🟢 متصل الآن – يظهر في الإسناد"
+                    else "⚪ غير متصل – لا يظهر في الإسناد" +
+                        if (driver.lastSeenAt > 0L)
+                            " • آخر ظهور ${formatDate(driver.lastSeenAt)}" else "",
+                    15f, if (onlineNow) Palette.GREEN else Palette.MUTED,
+                    bold = true
+                ), 6
+            )
+            card.addFull(text("الجوال: ${driver.phone}", 15f, Palette.BLUE), 4)
+            card.addFull(text("البريد: ${driver.email}", 14f, Palette.MUTED), 2)
+            card.addFull(
+                text(
+                    "رقم الهوية: " +
+                        driver.nationalId.ifBlank { "لم يُدخله المندوب بعد" },
+                    14f, Palette.INK
+                ), 2
+            )
             val active = orders.count {
                 it.deliveryUid == driver.uid &&
                     it.status != WaterOrder.STATUS_DELIVERED &&

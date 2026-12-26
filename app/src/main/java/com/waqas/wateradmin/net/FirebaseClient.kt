@@ -279,6 +279,8 @@ class FirebaseClient(context: Context) {
                     "name" to name, "phone" to phone, "email" to email,
                     "approved" to false, "available" to true,
                     "lat" to 0.0, "lng" to 0.0, "locationAt" to 0L,
+                    "nationalId" to "", "photo" to "",
+                    "online" to false, "lastSeenAt" to 0L,
                     "createdAt" to now, "updatedAt" to now
                 )
             )
@@ -415,7 +417,11 @@ class FirebaseClient(context: Context) {
         lng = f.optDouble("lng", 0.0),
         locationAt = f.optLong("locationAt", 0L),
         createdAt = f.optLong("createdAt", 0L),
-        updatedAt = f.optLong("updatedAt", 0L)
+        updatedAt = f.optLong("updatedAt", 0L),
+        nationalId = f.optString("nationalId"),
+        photo = f.optString("photo"),
+        online = f.optBoolean("online", false),
+        lastSeenAt = f.optLong("lastSeenAt", 0L)
     )
 
     // ---------- تحويل الحقول ----------
