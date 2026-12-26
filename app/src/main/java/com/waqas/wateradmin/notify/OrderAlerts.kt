@@ -132,7 +132,7 @@ object OrderAlerts {
             .apply {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
                     @Suppress("DEPRECATION")
-                    priority = Notification.PRIORITY_MAX
+                    setPriority(Notification.PRIORITY_MAX)
                     setSound(orderSoundUri(context))
                     setVibrate(vibrationPattern)
                 }
