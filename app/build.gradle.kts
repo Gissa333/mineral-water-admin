@@ -28,8 +28,8 @@ android {
         applicationId = "com.waqas.wateradmin"
         minSdk = 24
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.1.0"
+        versionCode = 6
+        versionName = "1.1.1"
     }
     buildTypes {
         release {
