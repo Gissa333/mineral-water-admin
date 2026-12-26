@@ -1,0 +1,699 @@
+package com.waqas.wateradmin
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.media.RingtoneManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.Switch
+import android.app.Notification
+import com.waqas.wateradmin.data.WaterLogic
+import com.waqas.wateradmin.data.WaterOrder
+import com.waqas.wateradmin.data.WaterProduct
+import com.waqas.wateradmin.net.FirebaseClient
+import com.waqas.wateradmin.net.FirebaseException
+import com.waqas.wateradmin.ui.Palette
+import com.waqas.wateradmin.ui.addFull
+import com.waqas.wateradmin.ui.addWeighted
+import com.waqas.wateradmin.ui.card
+import com.waqas.wateradmin.ui.column
+import com.waqas.wateradmin.ui.dp
+import com.waqas.wateradmin.ui.input
+import com.waqas.wateradmin.ui.primaryButton
+import com.waqas.wateradmin.ui.row
+import com.waqas.wateradmin.ui.scrollOf
+import com.waqas.wateradmin.ui.softButton
+import com.waqas.wateradmin.ui.space
+import com.waqas.wateradmin.ui.text
+import com.waqas.wateradmin.ui.toast
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+
+// © 2026 وقاص عباس جاويش التوم — جميع الحقوق محفوظة.
+
+/**
+ * تطبيق تحكم مياه وقاص المعدنية: استقبال طلبات العملاء بتحديث
+ * حي وتنبيه عند كل طلب جديد، تغيير حالات الطلبات، وإدارة
+ * الأصناف إضافة وتعديلًا وحذفًا تنعكس فورًا في تطبيق المتجر.
+ */
+class MainActivity : Activity() {
+
+    private lateinit var client: FirebaseClient
+    private val executor = Executors.newSingleThreadExecutor()
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var tab = TAB_ORDERS
+    private var adminState = STATE_LOADING
+    private var products: List<WaterProduct> = emptyList()
+    private var orders: List<WaterOrder> = emptyList()
+    private var statusFilter: String? = null
+    private var loadError: String? = null
+    private var editingProduct: WaterProduct? = null
+    private var showProductForm = false
+    private var showSplash = true
+    private val knownOrderIds = mutableSetOf<String>()
+    private var firstOrdersLoad = true
+
+    private val poller = object : Runnable {
+        override fun run() {
+            if (adminState == STATE_ADMIN) refresh(silent = true)
+            handler.postDelayed(this, 8_000L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        client = FirebaseClient(this)
+        createNotificationChannel()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
+        }
+        render()
+        checkAdminState()
+        handler.postDelayed({
+            showSplash = false
+            render()
+        }, 1_500L)
+        handler.postDelayed(poller, 8_000L)
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(poller)
+        executor.shutdownNow()
+        super.onDestroy()
+    }
+
+    // ---------- الحالة والبيانات ----------
+
+    private fun checkAdminState() {
+        if (!client.isSignedIn) {
+            adminState = STATE_SIGNED_OUT
+            render()
+            return
+        }
+        adminState = STATE_LOADING
+        render()
+        executor.execute {
+            try {
+                val adminUid = client.fetchAdminUid()
+                runOnUiThread {
+                    adminState = when {
+                        adminUid.isBlank() -> STATE_UNCLAIMED
+                        adminUid == client.uid -> STATE_ADMIN
+                        else -> STATE_NOT_ADMIN
+                    }
+                    render()
+                    if (adminState == STATE_ADMIN) refresh(silent = false)
+                }
+            } catch (e: FirebaseException) {
+                runOnUiThread {
+                    loadError = e.message
+                    adminState = STATE_SIGNED_OUT
+                    render()
+                }
+            }
+        }
+    }
+
+    private fun refresh(silent: Boolean) {
+        executor.execute {
+            try {
+                val fetchedOrders = client.fetchAllOrders()
+                val fetchedProducts = client.fetchProducts()
+                runOnUiThread {
+                    val newOrders = fetchedOrders.filter { it.id !in knownOrderIds }
+                    if (!firstOrdersLoad && newOrders.isNotEmpty()) {
+                        newOrders.forEach { notifyNewOrder(it) }
+                    }
+                    knownOrderIds.addAll(fetchedOrders.map { it.id })
+                    firstOrdersLoad = false
+                    orders = fetchedOrders
+                    products = fetchedProducts
+                    loadError = null
+                    render()
+                }
+            } catch (e: FirebaseException) {
+                runOnUiThread {
+                    if (!silent) {
+                        loadError = e.message
+                        render()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun runTask(action: () -> String, onSuccess: () -> Unit = { refresh(false) }) {
+        executor.execute {
+            try {
+                val message = action()
+                runOnUiThread {
+                    toast(message)
+                    onSuccess()
+                }
+            } catch (e: FirebaseException) {
+                runOnUiThread { toast(e.message ?: "تعذر إتمام العملية.") }
+            }
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID, "طلبات مياه جديدة", NotificationManager.IMPORTANCE_HIGH
+            ).apply { description = "تنبيه عند وصول طلب عميل جديد" }
+            getSystemService(NotificationManager::class.java)
+                .createNotificationChannel(channel)
+        }
+    }
+
+    private fun notifyNewOrder(order: WaterOrder) {
+        toast("طلب جديد من ${order.customerName} – ${WaterLogic.formatPrice(order.total)}")
+        try {
+            RingtoneManager.getRingtone(
+                this, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            )?.play()
+        } catch (e: Exception) {
+            // التنبيه المرئي يكفي عند تعذر الصوت
+        }
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION") Notification.Builder(this)
+        }
+        val notification = builder
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentTitle("طلب مياه جديد")
+            .setContentText(
+                "${order.customerName} – ${WaterLogic.formatPrice(order.total)}"
+            )
+            .setStyle(Notification.BigTextStyle().bigText(order.itemsText))
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java)
+            .notify(order.id.hashCode(), notification)
+    }
+
+    // ---------- الرسم ----------
+
+    private fun render() {
+        if (showSplash) {
+            val frame = FrameLayout(this)
+            frame.addView(
+                ImageView(this).apply {
+                    setImageResource(R.drawable.design)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                },
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            setContentView(frame)
+            return
+        }
+
+        val root = column(0)
+        root.setBackgroundColor(Palette.BG)
+        root.addView(ImageView(this).apply {
+            setImageResource(R.drawable.design)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(150)
+            )
+        })
+        val titleBar = row().apply {
+            setBackgroundColor(Palette.DEEP)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+        titleBar.addWeighted(
+            text(
+                "تحكم مياه وقاص", 19f,
+                android.graphics.Color.WHITE, bold = true
+            )
+        )
+        if (adminState == STATE_ADMIN) {
+            val newCount = orders.count { it.status == WaterOrder.STATUS_NEW }
+            titleBar.addView(
+                text(
+                    "طلبات جديدة: $newCount", 15f,
+                    android.graphics.Color.WHITE, bold = true
+                )
+            )
+        }
+        root.addView(titleBar)
+
+        val content = column()
+        when (adminState) {
+            STATE_LOADING -> content.addFull(
+                text("جارٍ التحقق من الحساب…", 16f, Palette.MUTED, gravity = Gravity.CENTER)
+            )
+            STATE_SIGNED_OUT -> renderAuth(content)
+            STATE_UNCLAIMED -> renderClaim(content)
+            STATE_NOT_ADMIN -> renderNotAdmin(content)
+            else -> {
+                val tabs = row().apply {
+                    setBackgroundColor(android.graphics.Color.WHITE)
+                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                }
+                listOf(
+                    TAB_ORDERS to "الطلبات (${orders.size})",
+                    TAB_PRODUCTS to "الأصناف (${products.size})",
+                    TAB_ACCOUNT to "حسابي"
+                ).forEach { (id, label) ->
+                    val button = if (tab == id) primaryButton(label) { tab = id; render() }
+                    else softButton(label) { tab = id; render() }
+                    tabs.addWeighted(button)
+                }
+                root.addView(tabs)
+                when (tab) {
+                    TAB_ORDERS -> renderOrders(content)
+                    TAB_PRODUCTS -> renderProducts(content)
+                    else -> renderAccount(content)
+                }
+            }
+        }
+        root.addView(
+            scrollOf(content), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+        setContentView(root)
+    }
+
+    private fun renderAuth(content: LinearLayout) {
+        content.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_launcher)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            layoutParams = LinearLayout.LayoutParams(dp(150), dp(150)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+        })
+        content.addFull(space(8))
+        if (loadError != null) {
+            content.addFull(text(loadError!!, 15f, Palette.RED, gravity = Gravity.CENTER))
+        }
+        var registering = false
+        val form = column(0)
+        fun drawForm() {
+            form.removeAllViews()
+            form.addFull(
+                text(
+                    if (registering) "إنشاء حساب التحكم" else "دخول حساب التحكم",
+                    20f, Palette.DEEP, bold = true, gravity = Gravity.CENTER
+                )
+            )
+            val emailInput = input("البريد الإلكتروني")
+            val passwordInput = input("كلمة المرور", password = true)
+            form.addFull(emailInput, 12)
+            form.addFull(passwordInput, 8)
+            form.addFull(primaryButton(if (registering) "إنشاء الحساب" else "دخول") {
+                val email = emailInput.text.toString().trim()
+                val password = passwordInput.text.toString()
+                if (email.isBlank() || password.isBlank()) {
+                    toast("أدخل البريد وكلمة المرور.")
+                    return@primaryButton
+                }
+                runTask(action = {
+                    if (registering) {
+                        client.signUp(email, password)
+                        "أُنشئ حسابك."
+                    } else {
+                        client.signIn(email, password)
+                        "مرحبًا بعودتك."
+                    }
+                }, onSuccess = { checkAdminState() })
+            }, 14)
+            form.addFull(softButton(
+                if (registering) "لدي حساب، تسجيل الدخول" else "أول مرة؟ إنشاء حساب التحكم"
+            ) {
+                registering = !registering
+                drawForm()
+            }, 10)
+        }
+        drawForm()
+        content.addView(form)
+    }
+
+    private fun renderClaim(content: LinearLayout) {
+        content.addFull(
+            text(
+                "تفعيل حساب التحكم", 21f, Palette.DEEP,
+                bold = true, gravity = Gravity.CENTER
+            )
+        )
+        content.addFull(
+            text(
+                "هذا الحساب (${client.email}) سيصبح حساب التحكم الوحيد " +
+                    "للمتجر: يستقبل الطلبات ويدير الأصناف والأسعار. " +
+                    "فعّله الآن قبل مشاركة تطبيق المتجر مع العملاء، " +
+                    "وستُزرع الأصناف الابتدائية تلقائيًا لتعدّل أسعارها بعدها.",
+                16f, Palette.INK
+            ), 12
+        )
+        content.addFull(primaryButton("تفعيل هذا الحساب كحساب التحكم") {
+            runTask(action = {
+                client.claimAdminAndSeed(WaterLogic.seedProducts(System.currentTimeMillis()))
+                "فُعّل حساب التحكم وزُرعت الأصناف الابتدائية."
+            }, onSuccess = { checkAdminState() })
+        }, 16)
+        content.addFull(softButton("تسجيل الخروج", Palette.RED) {
+            client.signOut(); checkAdminState()
+        }, 10)
+    }
+
+    private fun renderNotAdmin(content: LinearLayout) {
+        content.addFull(
+            text(
+                "هذا الحساب ليس حساب التحكم للمتجر. " +
+                    "سجّل الدخول بحساب التحكم الذي فُعّل أول مرة.",
+                16f, Palette.RED, gravity = Gravity.CENTER
+            )
+        )
+        content.addFull(softButton("تسجيل الخروج", Palette.RED) {
+            client.signOut(); checkAdminState()
+        }, 14)
+    }
+
+    private fun renderOrders(content: LinearLayout) {
+        if (loadError != null) {
+            content.addFull(text(loadError!!, 15f, Palette.RED, gravity = Gravity.CENTER))
+        }
+        val filters = row()
+        val allButton = if (statusFilter == null) primaryButton("الكل") {
+            statusFilter = null; render()
+        } else softButton("الكل") { statusFilter = null; render() }
+        filters.addWeighted(allButton)
+        WaterOrder.ALL_STATUSES.forEach { status ->
+            val count = orders.count { it.status == status }
+            val label = "${WaterLogic.statusLabel(status)} ($count)"
+            val button = if (statusFilter == status) primaryButton(label) {
+                statusFilter = status; render()
+            } else softButton(label) { statusFilter = status; render() }
+            filters.addWeighted(button)
+        }
+        content.addView(filters)
+        content.addFull(space(12))
+        val visible = orders.filter { statusFilter == null || it.status == statusFilter }
+        if (visible.isEmpty()) {
+            content.addFull(
+                text(
+                    "لا توجد طلبات هنا بعد. طلبات العملاء من تطبيق المتجر " +
+                        "تظهر هنا فور وصولها مع تنبيه.",
+                    16f, Palette.MUTED, gravity = Gravity.CENTER
+                )
+            )
+            return
+        }
+        visible.forEach { order -> content.addView(orderCard(order)) }
+    }
+
+    private fun orderCard(order: WaterOrder): View {
+        val card = card()
+        val top = row()
+        top.addWeighted(text(order.customerName, 18f, Palette.INK, bold = true))
+        top.addView(
+            text(
+                WaterLogic.statusLabel(order.status), 16f,
+                statusColor(order.status), bold = true
+            )
+        )
+        card.addView(top)
+        card.addFull(text("الجوال: ${order.customerPhone}", 15f, Palette.BLUE), 6)
+        card.addFull(text("العنوان: ${order.customerAddress}", 15f, Palette.INK), 4)
+        if (order.notes.isNotBlank()) {
+            card.addFull(text("ملاحظات: ${order.notes}", 14f, Palette.MUTED), 4)
+        }
+        card.addFull(text(order.itemsText, 15f, Palette.INK), 8)
+        card.addFull(
+            text(
+                "الإجمالي: ${WaterLogic.formatPrice(order.total)}" +
+                    "  •  ${formatDate(order.createdAt)}",
+                16f, Palette.DEEP, bold = true
+            ), 6
+        )
+        val actions = row()
+        WaterOrder.ALL_STATUSES
+            .filter { it != order.status }
+            .forEach { status ->
+                val color = if (status == WaterOrder.STATUS_CANCELLED) Palette.RED
+                else Palette.BLUE
+                actions.addWeighted(softButton(WaterLogic.statusLabel(status), color) {
+                    runTask(action = {
+                        client.updateOrderStatus(order.id, status)
+                        "صارت حالة الطلب: ${WaterLogic.statusLabel(status)}"
+                    })
+                })
+            }
+        card.addFull(actions, 10)
+        return card
+    }
+
+    private fun renderProducts(content: LinearLayout) {
+        content.addFull(primaryButton("＋ إضافة منتج جديد") {
+            editingProduct = null
+            showProductForm = true
+            render()
+        })
+        content.addFull(space(12))
+        if (showProductForm) {
+            content.addView(productForm(editingProduct))
+            content.addFull(space(12))
+        }
+        if (products.isEmpty() && !showProductForm) {
+            content.addFull(
+                text(
+                    "لا توجد أصناف بعد. أضف أول منتج وسيظهر في المتجر فورًا.",
+                    16f, Palette.MUTED, gravity = Gravity.CENTER
+                )
+            )
+        }
+        products.forEach { product -> content.addView(productCard(product)) }
+    }
+
+    private fun productCard(product: WaterProduct): View {
+        val card = card()
+        val top = row()
+        val iconView = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageResource(R.drawable.ic_launcher)
+        }
+        if (product.imageUrl.isNotBlank()) loadRemoteImage(product.imageUrl, iconView)
+        top.addView(iconView)
+        val titles = column(0).apply { setPadding(dp(12), 0, dp(12), 0) }
+        titles.addFull(text("${product.icon} ${product.name}", 17f, Palette.INK, bold = true))
+        titles.addFull(text(product.size, 14f, Palette.BLUE, bold = true))
+        top.addWeighted(titles)
+        top.addView(
+            text(
+                if (product.available) "متوفر" else "مخفي",
+                14f, if (product.available) Palette.GREEN else Palette.RED, bold = true
+            )
+        )
+        card.addView(top)
+        if (product.description.isNotBlank()) {
+            card.addFull(text(product.description, 14f, Palette.MUTED), 6)
+        }
+        card.addFull(
+            text(WaterLogic.formatPrice(product.price), 18f, Palette.DEEP, bold = true), 6
+        )
+        val actions = row()
+        actions.addWeighted(softButton("تعديل") {
+            editingProduct = product
+            showProductForm = true
+            render()
+        })
+        actions.addWeighted(softButton(
+            if (product.available) "إخفاء" else "إظهار"
+        ) {
+            runTask(action = {
+                client.updateProduct(
+                    product.copy(
+                        available = !product.available,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                if (product.available) "أُخفي المنتج من المتجر." else "ظهر المنتج في المتجر."
+            })
+        })
+        actions.addWeighted(softButton("حذف", Palette.RED) {
+            AlertDialog.Builder(this)
+                .setTitle("حذف المنتج")
+                .setMessage(
+                    "سيُحذف «${product.name} – ${product.size}» نهائيًا " +
+                        "من المتجر. هل أنت متأكد؟"
+                )
+                .setPositiveButton("نعم، احذف") { _, _ ->
+                    runTask(action = {
+                        client.deleteProduct(product.id)
+                        "حُذف المنتج من المتجر."
+                    })
+                }
+                .setNegativeButton("تراجع", null)
+                .show()
+        })
+        card.addFull(actions, 10)
+        return card
+    }
+
+    private fun productForm(existing: WaterProduct?): View {
+        val card = card()
+        card.addFull(
+            text(
+                if (existing == null) "منتج جديد" else "تعديل المنتج",
+                18f, Palette.DEEP, bold = true
+            )
+        )
+        val nameInput = input("اسم المنتج", existing?.name ?: "")
+        val sizeInput = input("الحجم / العبوة (مثال: كرتون 600 مل × 30)", existing?.size ?: "")
+        val priceInput = input(
+            "السعر بالريال", existing?.price?.toString() ?: "", numeric = true
+        )
+        val descInput = input("الوصف", existing?.description ?: "", multiline = true)
+        val imageInput = input("رابط صورة المنتج (اختياري)", existing?.imageUrl ?: "")
+        val iconInput = input("أيقونة (رمز واحد)", existing?.icon ?: "💧")
+        val availableSwitch = Switch(this).apply {
+            text = "متوفر في المتجر"
+            textSize = 16f
+            isChecked = existing?.available ?: true
+        }
+        card.addFull(nameInput, 10)
+        card.addFull(sizeInput, 8)
+        card.addFull(priceInput, 8)
+        card.addFull(descInput, 8)
+        card.addFull(imageInput, 8)
+        card.addFull(iconInput, 8)
+        card.addFull(availableSwitch, 8)
+        val actions = row()
+        actions.addWeighted(primaryButton("حفظ") {
+            val name = nameInput.text.toString().trim()
+            val size = sizeInput.text.toString().trim()
+            val price = priceInput.text.toString().trim().toDoubleOrNull()
+            if (name.isBlank() || size.isBlank() || price == null || price < 0) {
+                toast("أكمل الاسم والحجم وسعرًا صحيحًا.")
+                return@primaryButton
+            }
+            val now = System.currentTimeMillis()
+            val product = WaterProduct(
+                id = existing?.id ?: "",
+                name = name, size = size,
+                description = descInput.text.toString().trim(),
+                price = price,
+                available = availableSwitch.isChecked,
+                imageUrl = imageInput.text.toString().trim(),
+                icon = iconInput.text.toString().trim().ifBlank { "💧" },
+                sortOrder = existing?.sortOrder ?: (products.size + 1),
+                createdAt = existing?.createdAt ?: now,
+                updatedAt = now
+            )
+            runTask(action = {
+                if (existing == null) {
+                    client.createProduct(product)
+                    "أُضيف المنتج وظهر في المتجر."
+                } else {
+                    client.updateProduct(product)
+                    "حُدّث المنتج في المتجر."
+                }
+            }, onSuccess = {
+                showProductForm = false
+                editingProduct = null
+                refresh(false)
+            })
+        })
+        actions.addWeighted(softButton("إلغاء", Palette.RED) {
+            showProductForm = false
+            editingProduct = null
+            render()
+        })
+        card.addFull(actions, 12)
+        return card
+    }
+
+    private fun renderAccount(content: LinearLayout) {
+        content.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_launcher)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            layoutParams = LinearLayout.LayoutParams(dp(150), dp(150)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+        })
+        content.addFull(space(8))
+        content.addFull(
+            text("حساب التحكم", 20f, Palette.DEEP, bold = true, gravity = Gravity.CENTER)
+        )
+        content.addFull(text(client.email, 16f, Palette.MUTED, gravity = Gravity.CENTER))
+        content.addFull(
+            text(
+                "الأصناف: ${products.size}  •  الطلبات: ${orders.size}  •  " +
+                    "جديدة: ${orders.count { it.status == WaterOrder.STATUS_NEW }}",
+                15f, Palette.INK, gravity = Gravity.CENTER
+            ), 10
+        )
+        content.addFull(primaryButton("تحديث الآن") { refresh(false) }, 16)
+        content.addFull(softButton("تسجيل الخروج", Palette.RED) {
+            client.signOut()
+            orders = emptyList()
+            products = emptyList()
+            knownOrderIds.clear()
+            firstOrdersLoad = true
+            checkAdminState()
+        }, 10)
+    }
+
+    // ---------- مساعدات ----------
+
+    private fun statusColor(status: String): Int = when (status) {
+        WaterOrder.STATUS_NEW -> Palette.ORANGE
+        WaterOrder.STATUS_PREPARING -> Palette.BLUE
+        WaterOrder.STATUS_ON_THE_WAY -> Palette.SKY
+        WaterOrder.STATUS_DELIVERED -> Palette.GREEN
+        else -> Palette.RED
+    }
+
+    private fun formatDate(millis: Long): String =
+        if (millis <= 0L) "" else SimpleDateFormat("d/M/yyyy – h:mm a", Locale("ar"))
+            .format(Date(millis))
+
+    private fun loadRemoteImage(url: String, target: ImageView) {
+        executor.execute {
+            try {
+                val bitmap = URL(url).openStream().use { BitmapFactory.decodeStream(it) }
+                if (bitmap != null) runOnUiThread { target.setImageBitmap(bitmap) }
+            } catch (e: Exception) {
+                // تبقى أيقونة الشعار بديلًا
+            }
+        }
+    }
+
+    companion object {
+        private const val TAB_ORDERS = 0
+        private const val TAB_PRODUCTS = 1
+        private const val TAB_ACCOUNT = 2
+        private const val STATE_LOADING = 0
+        private const val STATE_SIGNED_OUT = 1
+        private const val STATE_UNCLAIMED = 2
+        private const val STATE_NOT_ADMIN = 3
+        private const val STATE_ADMIN = 4
+        private const val CHANNEL_ID = "water_new_orders"
+    }
+}
